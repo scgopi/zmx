@@ -680,6 +680,11 @@ const Daemon = struct {
     is_task_mode: bool = false, // flag for when session is run as a task
     task_exit_code: ?u8 = null, // null = running or n/a, set when task completes
     task_ended_at: ?u64 = null, // timestamp when task exited
+    // Carries the tail of the previous PTY read so daemonLoop's task-exit marker
+    // search can see across a read() boundary. Sized to comfortably hold
+    // "ZMX_TASK_COMPLETED:" (19 bytes) plus a u8 exit code and CRLF.
+    marker_carry: [32]u8 = undefined,
+    marker_carry_len: usize = 0,
     pty_fd: i32 = -1, // set by daemonLoop so handleRun can probe the foreground process
     pty_write_buf: std.ArrayList(u8) = .empty,
 
@@ -1369,6 +1374,9 @@ const Daemon = struct {
         // because task_exit_code is still set from the first run.
         self.task_exit_code = null;
         self.task_ended_at = null;
+        // The tail still holds the previous command's marker; left in place, the
+        // next read finds it again and ends this command as it starts.
+        self.marker_carry_len = 0;
         self.is_task_mode = true;
 
         if (payload.len == 0) return;
@@ -2936,12 +2944,6 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32) !void {
     var vt_stream = term.vtStream();
     defer vt_stream.deinit();
 
-    // Carries the tail of the previous PTY read so the task-exit marker
-    // search below can see across a read() boundary. Sized to comfortably
-    // hold "ZMX_TASK_COMPLETED:" (19 bytes) plus a u8 exit code and CRLF.
-    var marker_carry: [32]u8 = undefined;
-    var marker_carry_len: usize = 0;
-
     daemon_loop: while (daemon.running) {
         poll_fds.clearRetainingCapacity();
 
@@ -3057,10 +3059,10 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32) !void {
                     // scheduler, e.g. containers), so prepend the tail carried
                     // over from the previous read before searching.
                     if (daemon.is_task_mode and daemon.task_exit_code == null) {
-                        var scan_buf: [marker_carry.len + buf.len]u8 = undefined;
-                        @memcpy(scan_buf[0..marker_carry_len], marker_carry[0..marker_carry_len]);
-                        @memcpy(scan_buf[marker_carry_len..][0..n], buf[0..n]);
-                        const scan_len = marker_carry_len + n;
+                        var scan_buf: [daemon.marker_carry.len + buf.len]u8 = undefined;
+                        @memcpy(scan_buf[0..daemon.marker_carry_len], daemon.marker_carry[0..daemon.marker_carry_len]);
+                        @memcpy(scan_buf[daemon.marker_carry_len..][0..n], buf[0..n]);
+                        const scan_len = daemon.marker_carry_len + n;
 
                         if (util.findTaskExitMarker(scan_buf[0..scan_len])) |exit_code| {
                             daemon.task_exit_code = exit_code;
@@ -3075,10 +3077,10 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32) !void {
                             }
                         }
 
-                        marker_carry_len = @min(marker_carry.len, scan_len);
+                        daemon.marker_carry_len = @min(daemon.marker_carry.len, scan_len);
                         @memcpy(
-                            marker_carry[0..marker_carry_len],
-                            scan_buf[scan_len - marker_carry_len .. scan_len],
+                            daemon.marker_carry[0..daemon.marker_carry_len],
+                            scan_buf[scan_len - daemon.marker_carry_len .. scan_len],
                         );
                     }
 
