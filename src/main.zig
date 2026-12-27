@@ -284,7 +284,10 @@ pub fn main() !void {
         const sesh = try socket.getSeshName(alloc, session_name);
         defer alloc.free(sesh);
         const socket_path = socket.getSocketPath(alloc, cfg.socket_dir, sesh) catch |err| switch (err) {
-            error.NameTooLong => return socket.printSessionNameTooLong(sesh, cfg.socket_dir),
+            error.NameTooLong => {
+                socket.printSessionNameTooLong(sesh, cfg.socket_dir);
+                std.process.exit(SEND_NOT_HANDED_OVER);
+            },
             error.OutOfMemory => return err,
         };
         return send(&cfg, sesh, socket_path, text_parts.items, .Send);
@@ -304,7 +307,10 @@ pub fn main() !void {
         const sesh = try socket.getSeshName(alloc, session_name);
         defer alloc.free(sesh);
         const socket_path = socket.getSocketPath(alloc, cfg.socket_dir, sesh) catch |err| switch (err) {
-            error.NameTooLong => return socket.printSessionNameTooLong(sesh, cfg.socket_dir),
+            error.NameTooLong => {
+                socket.printSessionNameTooLong(sesh, cfg.socket_dir);
+                std.process.exit(SEND_NOT_HANDED_OVER);
+            },
             error.OutOfMemory => return err,
         };
         return send(&cfg, sesh, socket_path, text_parts.items, .Output);
@@ -2576,11 +2582,18 @@ fn writeFile(daemon: *Daemon, file_path: []const u8) !void {
     return error.NoAckReceived;
 }
 
+/// Exit codes of `send` and `print`, from sysexits.h. Nothing was typed: the
+/// same text can be sent again.
+const SEND_NOT_HANDED_OVER = 75;
+/// The connection broke while the text was being written: sending it again may
+/// type it twice.
+const SEND_UNKNOWN = 74;
+
 fn send(cfg: *Cfg, session_name: []const u8, socket_path: []const u8, text_parts: [][]const u8, tag: ipc.Tag) !void {
     std.log.info("send session={s}", .{session_name});
     const alloc = std.heap.c_allocator;
     var buf: [4096]u8 = undefined;
-    var w = std.fs.File.stdout().writer(&buf);
+    var w = std.fs.File.stderr().writer(&buf);
 
     var payload = std.ArrayList(u8).empty;
     defer payload.deinit(alloc);
@@ -2621,21 +2634,28 @@ fn send(cfg: *Cfg, session_name: []const u8, socket_path: []const u8, text_parts
         std.log.err("session unresponsive: {s}", .{@errorName(err)});
         if (err == error.ConnectionRefused) {
             socket.cleanupStaleSocket(dir, session_name);
-            try w.interface.print("cleaned up stale session {s}\n", .{session_name});
+            w.interface.print("cleaned up stale session {s}\n", .{session_name}) catch {};
+        } else if (dir.access(session_name, .{}) == error.FileNotFound) {
+            w.interface.print("session {s} does not exist\n", .{session_name}) catch {};
         } else {
-            try w.interface.print(
+            w.interface.print(
                 "session {s} is unresponsive ({s})\ndaemon may be busy: try again\n",
                 .{ session_name, @errorName(err) },
-            );
+            ) catch {};
         }
-        try w.interface.flush();
-        return;
+        w.interface.flush() catch {};
+        std.process.exit(SEND_NOT_HANDED_OVER);
     };
     defer probe_result.deinit();
 
-    ipc.send(probe_result.fd, tag, payload.items) catch |err| switch (err) {
-        error.ConnectionResetByPeer, error.BrokenPipe => return,
-        else => return err,
+    ipc.send(probe_result.fd, tag, payload.items) catch |err| {
+        std.log.err("send failed: {s}", .{@errorName(err)});
+        w.interface.print(
+            "session {s} closed the connection ({s})\nit is unknown whether it took the text\n",
+            .{ session_name, @errorName(err) },
+        ) catch {};
+        w.interface.flush() catch {};
+        std.process.exit(SEND_UNKNOWN);
     };
 }
 

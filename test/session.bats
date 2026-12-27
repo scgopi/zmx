@@ -104,6 +104,29 @@ load test_helper
   [ "$status" -ne 0 ]
 }
 
+@test "send: exits 75 for a session that does not exist" {
+  run "$ZMX" send test-send-nosuch "text"
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"does not exist"* ]]
+}
+
+@test "send: exits 75 and types nothing while the daemon does not answer" {
+  "$ZMX" run test-send-stopped -d cat
+  wait_for_session test-send-stopped
+  local task daemon
+  task=$("$ZMX" list | grep "test-send-stopped" | grep -o 'pid=[0-9]*' | cut -d= -f2)
+  daemon=$(ps -o ppid= -p "$task" | tr -d ' ')
+  kill -STOP "$daemon"
+  run "$ZMX" send test-send-stopped "never-typed"
+  kill -CONT "$daemon"
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"unresponsive"* ]]
+  "$ZMX" send test-send-stopped "typed-later"
+  wait_for_output test-send-stopped typed-later
+  run "$ZMX" history test-send-stopped
+  [[ "$output" != *"never-typed"* ]]
+}
+
 @test "send: accepts piped stdin" {
   "$ZMX" run test-send-pipe -d echo ready
   wait_for_session test-send-pipe
