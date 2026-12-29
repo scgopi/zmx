@@ -36,7 +36,7 @@ PY
   inode="$(ls -i "$ZMX_DIR/old")"
 
   run "$ZMX" ls
-  [[ "$output" == *"err=Unresponsive"* ]]
+  echo "$output" | grep -q "err=Unresponsive"
   run "$ZMX" kill old
   run "$ZMX" run old -d sleep 300
   [ "$status" -ne 0 ]
@@ -49,12 +49,17 @@ PY
   "$ZMX" kill old
 }
 
-@test "the shell in a session does not hold its lock" {
-  "$ZMX" run mine -d sleep 300
+@test "the agent in a session does not hold its lock" {
+  # Started directly: bash on macOS closes what it inherits when it is a login shell.
+  python3 -c 'import pty, sys; pty.spawn(sys.argv[1:])' "$ZMX" attach mine sleep 300 \
+    </dev/null >/dev/null 2>&1 3>&- &
+  viewer=$!
   wait_for_session mine
-  shell_pid="$(daemon_of mine)"
-  daemon_pid="$(ps -o ppid= -p "$shell_pid" | tr -d ' ')"
+  kill "$viewer"
+  agent_pid="$(daemon_of mine)"
+  daemon_pid="$(ps -o ppid= -p "$agent_pid" | tr -d ' ')"
   lsof -p "$daemon_pid" | grep -q "locks/mine"
-  ! lsof -p "$shell_pid" | grep -q "locks/mine"
+  lsof -p "$agent_pid" | grep -q "cwd"
+  [ -z "$(lsof -p "$agent_pid" | grep "locks/mine")" ]
   "$ZMX" kill mine
 }
