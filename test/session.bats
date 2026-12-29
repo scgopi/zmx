@@ -107,7 +107,7 @@ load test_helper
 @test "send: exits 75 for a session that does not exist" {
   run "$ZMX" send test-send-nosuch "text"
   [ "$status" -eq 75 ]
-  [[ "$output" == *"does not exist"* ]]
+  echo "$output" | grep -qF "does not exist"
 }
 
 @test "send: exits 75 and types nothing while the daemon does not answer" {
@@ -120,11 +120,11 @@ load test_helper
   run "$ZMX" send test-send-stopped "never-typed"
   kill -CONT "$daemon"
   [ "$status" -eq 75 ]
-  [[ "$output" == *"unresponsive"* ]]
+  echo "$output" | grep -qF "unresponsive"
   "$ZMX" send test-send-stopped "typed-later"
   wait_for_output test-send-stopped typed-later
   run "$ZMX" history test-send-stopped
-  [[ "$output" != *"never-typed"* ]]
+  [ -z "$(echo "$output" | grep -F "never-typed")" ]
 }
 
 @test "send: accepts piped stdin" {
@@ -137,7 +137,7 @@ load test_helper
 
   wait_for_output test-send-pipe piped-marker-xyz789
   run "$ZMX" history test-send-pipe
-  [[ "$output" == *"piped-marker-xyz789"* ]]
+  echo "$output" | grep -qF "piped-marker-xyz789"
 }
 
 # ============================================================================
