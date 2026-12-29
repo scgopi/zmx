@@ -36,7 +36,85 @@ pub fn sessionConnect(sesh: []const u8) !i32 {
     return socket_fd;
 }
 
-pub fn cleanupStaleSocket(dir: std.fs.Dir, session_name: []const u8) void {
+pub const Lock = union(enum) {
+    taken: posix.fd_t,
+    /// A living daemon has it, or a process that is making the session.
+    held,
+    /// This file system has no locks: nothing is known.
+    unsupported,
+
+    pub fn release(self: Lock) void {
+        switch (self) {
+            .taken => |fd| posix.close(fd),
+            else => {},
+        }
+    }
+};
+
+/// A daemon holds its session's lock from before its socket exists until its process ends:
+/// only who can take it may make the session. A lock that is free says nothing about a
+/// daemon from before there were locks; `isAbandoned` does.
+pub fn lockSession(dir: std.fs.Dir, session_name: []const u8) !Lock {
+    dir.makeDir("locks") catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    var locks = try dir.openDir("locks", .{});
+    defer locks.close();
+    const file = try locks.createFile(session_name, .{ .truncate = false });
+    errdefer file.close();
+    posix.flock(file.handle, posix.LOCK.EX | posix.LOCK.NB) catch |err| switch (err) {
+        error.WouldBlock => {
+            file.close();
+            return .held;
+        },
+        error.FileLocksNotSupported => {
+            file.close();
+            return .unsupported;
+        },
+        else => return err,
+    };
+    return .{ .taken = file.handle };
+}
+
+/// Whether no process has this socket open, so its file is all that is left of it.
+///
+/// A refused connection does not say that: a socket refuses between bind and listen, and on
+/// macOS while its accept queue is full. So this asks with a socket of the wrong type. The
+/// kernel looks at the type only after it has found a living socket behind the file, and
+/// before it looks at the queue.
+pub fn isAbandoned(dir: std.fs.Dir, session_name: []const u8) !bool {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = try std.os.getFdPath(dir.fd, &path_buf);
+    var buf: [max_socket_path_len + 1]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir_path, session_name });
+    const addr = try std.net.Address.initUnix(path);
+    const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
+    defer posix.close(fd);
+    return switch (posix.errno(posix.system.connect(fd, &addr.any, addr.getOsSockLen()))) {
+        .CONNREFUSED => true,
+        else => false,
+    };
+}
+
+/// Deletes a socket that refused a connection, unless it is a living one. Returns whether
+/// the session is gone.
+pub fn cleanupStaleSocket(dir: std.fs.Dir, session_name: []const u8) bool {
+    const lock = lockSession(dir, session_name) catch |err| {
+        std.log.warn("no lock, keeping socket session={s} err={s}", .{ session_name, @errorName(err) });
+        return false;
+    };
+    defer lock.release();
+    if (lock == .held) {
+        std.log.warn("socket refused but its daemon lives session={s}", .{session_name});
+        return false;
+    }
+    if (!(isAbandoned(dir, session_name) catch false)) return false;
+    deleteSocket(dir, session_name);
+    return true;
+}
+
+pub fn deleteSocket(dir: std.fs.Dir, session_name: []const u8) void {
     std.log.warn("stale socket found, cleaning up session={s}", .{session_name});
     dir.deleteFile(session_name) catch |err| {
         std.log.warn("failed to delete stale socket err={s}", .{@errorName(err)});

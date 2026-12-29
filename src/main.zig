@@ -884,6 +884,58 @@ const Daemon = struct {
         return master_fd;
     }
 
+    const CLAIM_TIMEOUT_MS = 5000;
+
+    /// The right to create this session, or null when it is there to attach to. A daemon
+    /// that is ending, or a session that is just being made, is waited for. One that lives
+    /// and cannot be reached is an error: a second must never be made beside it.
+    fn claimSession(self: *Daemon, dir: std.fs.Dir) !?socket.Lock {
+        var timer = try std.time.Timer.start();
+        while (true) {
+            if (try self.isReachable(dir)) return null;
+            const lock = try socket.lockSession(dir, self.session_name);
+            if (lock != .held) {
+                if (!try socket.sessionExists(dir, self.session_name)) return lock;
+                if (socket.isAbandoned(dir, self.session_name) catch false) {
+                    socket.deleteSocket(dir, self.session_name);
+                    return lock;
+                }
+                // A daemon from before there were locks.
+                lock.release();
+            }
+            if (timer.read() > CLAIM_TIMEOUT_MS * std.time.ns_per_ms) {
+                std.log.err("session lives but cannot be reached session={s}", .{self.session_name});
+                return error.SessionUnresponsive;
+            }
+            std.Thread.sleep(20 * std.time.ns_per_ms);
+        }
+    }
+
+    fn isReachable(self: *Daemon, dir: std.fs.Dir) !bool {
+        if (!try socket.sessionExists(dir, self.session_name)) return false;
+        const fd = ipc.connectSession(self.socket_path) catch |err| switch (err) {
+            error.ConnectionRefused => return false,
+            // Connect failed for an unusual reason. The check is only to
+            // decide create-vs-attach; the socket file exists, so proceed
+            // to attach rather than fail or orphan.
+            else => {
+                std.log.warn(
+                    "connect failed ({s}), proceeding to attach session={s}",
+                    .{ @errorName(err), self.session_name },
+                );
+                return true;
+            },
+        };
+        posix.close(fd);
+        if (self.command != null) {
+            std.log.warn(
+                "session already exists, ignoring command session={s}",
+                .{self.session_name},
+            );
+        }
+        return true;
+    }
+
     /// ensureSession "upserts" a session by checking if the unix socket exists already.
     /// If not it creates one and spawns the daemon.
     fn ensureSession(self: *Daemon) !EnsureSessionResult {
@@ -891,37 +943,9 @@ const Daemon = struct {
         var dir = try std.fs.openDirAbsolute(self.cfg.socket_dir, .{});
         defer dir.close();
 
-        const exists = try socket.sessionExists(dir, self.session_name);
-        var should_create = !exists;
-
-        if (exists) {
-            if (ipc.connectSession(self.socket_path)) |fd| {
-                posix.close(fd);
-                if (self.command != null) {
-                    std.log.warn(
-                        "session already exists, ignoring command session={s}",
-                        .{self.session_name},
-                    );
-                }
-            } else |err| switch (err) {
-                // Daemon is definitively gone: safe to replace.
-                error.ConnectionRefused => {
-                    socket.cleanupStaleSocket(dir, self.session_name);
-                    should_create = true;
-                },
-                // Connect failed for an unusual reason. The check is only to
-                // decide create-vs-attach; the socket file exists, so proceed
-                // to attach rather than fail or orphan.
-                else => {
-                    std.log.warn(
-                        "connect failed ({s}), proceeding to attach session={s}",
-                        .{ @errorName(err), self.session_name },
-                    );
-                },
-            }
-        }
-
-        if (should_create) {
+        const lock = try self.claimSession(dir);
+        if (lock) |held| {
+            defer held.release();
             std.log.info("creating session={s}", .{self.session_name});
             const server_sock_fd = try socket.createSocket(self.socket_path);
 
@@ -965,13 +989,14 @@ const Daemon = struct {
                 // FD gets closed, and spawnPty() reuses that FD number for
                 // the PTY master, causing log writes to leak into the terminal.
                 //
-                // Skip server_sock_fd (needed for IPC) and dir.fd (needed to
-                // delete the socket file on shutdown).
+                // Skip server_sock_fd (needed for IPC), dir.fd (needed to
+                // delete the socket file on shutdown) and the session's lock.
                 {
                     const dir_fd = @as(i32, @intCast(dir.fd));
+                    const lock_fd: i32 = if (held == .taken) held.taken else -1;
                     var fd: i32 = 3;
                     while (fd < 64) : (fd += 1) {
-                        if (fd == server_sock_fd or fd == dir_fd) continue;
+                        if (fd == server_sock_fd or fd == dir_fd or fd == lock_fd) continue;
                         _ = std.c.close(fd);
                     }
                 }
@@ -2056,7 +2081,7 @@ fn detachAll(cfg: *Cfg) !void {
     defer alloc.free(socket_path);
     const fd = ipc.connectSession(socket_path) catch |err| {
         std.log.err("session unresponsive: {s}", .{@errorName(err)});
-        if (err == error.ConnectionRefused) socket.cleanupStaleSocket(dir, session_name);
+        if (err == error.ConnectionRefused) _ = socket.cleanupStaleSocket(dir, session_name);
         return;
     };
     defer posix.close(fd);
@@ -2093,8 +2118,8 @@ fn kill(cfg: *Cfg, session_name: []const u8, force: bool) !void {
         std.log.err("session unresponsive: {s}", .{@errorName(err)});
         var buf: [4096]u8 = undefined;
         var w = std.fs.File.stdout().writer(&buf);
-        if (force or err == error.ConnectionRefused) {
-            socket.cleanupStaleSocket(dir, session_name);
+        if (force) socket.deleteSocket(dir, session_name);
+        if (force or (err == error.ConnectionRefused and socket.cleanupStaleSocket(dir, session_name))) {
             w.interface.print("cleaned up stale session {s}\n", .{session_name}) catch {};
         } else {
             w.interface.print(
@@ -2265,7 +2290,7 @@ fn fetchHistory(
     }
 
     const fd = ipc.connectSession(socket_path) catch |err| {
-        if (err == error.ConnectionRefused) socket.cleanupStaleSocket(dir, session_name);
+        if (err == error.ConnectionRefused) _ = socket.cleanupStaleSocket(dir, session_name);
         return err;
     };
     defer posix.close(fd);
@@ -2329,7 +2354,7 @@ fn history(cfg: *Cfg, session_name: []const u8, format: util.HistoryFormat) !voi
     }
     const fd = ipc.connectSession(socket_path) catch |err| {
         std.log.err("session unresponsive: {s}", .{@errorName(err)});
-        if (err == error.ConnectionRefused) socket.cleanupStaleSocket(dir, session_name);
+        if (err == error.ConnectionRefused) _ = socket.cleanupStaleSocket(dir, session_name);
         return;
     };
     defer posix.close(fd);
@@ -2388,7 +2413,7 @@ fn switchSesh(daemon: *Daemon, current_sesh: []const u8) !void {
     }
     const fd = ipc.connectSession(socket_path) catch |err| {
         std.log.err("session unresponsive: {s}", .{@errorName(err)});
-        if (err == error.ConnectionRefused) socket.cleanupStaleSocket(dir, current_sesh);
+        if (err == error.ConnectionRefused) _ = socket.cleanupStaleSocket(dir, current_sesh);
         return;
     };
     defer posix.close(fd);
@@ -2534,8 +2559,7 @@ fn writeFile(daemon: *Daemon, file_path: []const u8) !void {
 
     const result = ipc.probeSession(daemon.alloc, socket_path) catch |err| {
         std.log.err("session unresponsive: {s}", .{@errorName(err)});
-        if (err == error.ConnectionRefused) {
-            socket.cleanupStaleSocket(dir, daemon.session_name);
+        if (err == error.ConnectionRefused and socket.cleanupStaleSocket(dir, daemon.session_name)) {
             w.interface.print("cleaned up stale session {s}\n", .{daemon.session_name}) catch {};
         } else {
             w.interface.print(
@@ -2632,8 +2656,7 @@ fn send(cfg: *Cfg, session_name: []const u8, socket_path: []const u8, text_parts
 
     const probe_result = ipc.probeSession(alloc, socket_path) catch |err| {
         std.log.err("session unresponsive: {s}", .{@errorName(err)});
-        if (err == error.ConnectionRefused) {
-            socket.cleanupStaleSocket(dir, session_name);
+        if (err == error.ConnectionRefused and socket.cleanupStaleSocket(dir, session_name)) {
             w.interface.print("cleaned up stale session {s}\n", .{session_name}) catch {};
         } else if (dir.access(session_name, .{}) == error.FileNotFound) {
             w.interface.print("session {s} does not exist\n", .{session_name}) catch {};
