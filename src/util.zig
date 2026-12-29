@@ -55,23 +55,22 @@ pub fn get_session_entries(
             defer alloc.free(socket_path);
 
             const result = ipc.probeSession(alloc, socket_path) catch |err| {
+                // Only clean up when the daemon is definitively gone. A busy
+                // daemon can miss the probe timeout; deleting its socket
+                // orphans it permanently.
+                const lives = err == error.ConnectionRefused and
+                    !socket.cleanupStaleSocket(dir, entry.name);
                 try sessions.append(alloc, .{
                     .name = name,
                     .pid = null,
                     .clients_len = null,
                     .is_error = true,
-                    .error_name = @errorName(err),
+                    .error_name = if (lives) "Unresponsive" else @errorName(err),
                     .created_at = 0,
                     .task_exit_code = 1,
                     .task_ended_at = 0,
                     .labels = "",
                 });
-                // Only clean up when the daemon is definitively gone. A busy
-                // daemon can miss the probe timeout; deleting its socket
-                // orphans it permanently.
-                if (err == error.ConnectionRefused) {
-                    socket.cleanupStaleSocket(dir, entry.name);
-                }
                 continue;
             };
             defer result.deinit();
@@ -1853,4 +1852,54 @@ test "classifyInput: mid-sequence chunk is all tail" {
     try testing.expectEqual(@as(?usize, 0), cont.tail_start);
     const fin = c.classify("0;20M");
     try testing.expect(fin.mouse);
+}
+
+/// Bound and not listening: a session while it is being made. It refuses like a dead one.
+fn bindForTest(dir: std.fs.Dir, name: []const u8) !posix.fd_t {
+    const alloc = std.testing.allocator;
+    const dir_path = try dir.realpathAlloc(alloc, ".");
+    defer alloc.free(dir_path);
+    const path = try std.fs.path.join(alloc, &.{ dir_path, name });
+    defer alloc.free(path);
+    const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+    errdefer posix.close(fd);
+    var addr = try std.net.Address.initUnix(path);
+    try posix.bind(fd, &addr.any, addr.getOsSockLen());
+    try std.testing.expectError(error.ConnectionRefused, ipc.connectSession(path));
+    return fd;
+}
+
+fn listForTest(dir: std.fs.Dir) !?[]const u8 {
+    const alloc = std.testing.allocator;
+    const dir_path = try dir.realpathAlloc(alloc, ".");
+    defer alloc.free(dir_path);
+    var entries = try get_session_entries(alloc, dir_path);
+    defer entries.deinit(alloc);
+    defer for (entries.items) |e| alloc.free(e.name);
+    return if (entries.items.len == 0) null else entries.items[0].error_name;
+}
+
+test "a living socket that refuses is kept, with no lock to protect it" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const fd = try bindForTest(tmp.dir, "a");
+    try std.testing.expectEqualStrings("Unresponsive", (try listForTest(tmp.dir)).?);
+    try std.testing.expect(try socket.sessionExists(tmp.dir, "a"));
+
+    posix.close(fd);
+    try std.testing.expectEqualStrings("ConnectionRefused", (try listForTest(tmp.dir)).?);
+    try std.testing.expect(!try socket.sessionExists(tmp.dir, "a"));
+}
+
+test "a socket is kept while the session's lock is held" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    posix.close(try bindForTest(tmp.dir, "a"));
+    const lock = try socket.lockSession(tmp.dir, "a");
+    try std.testing.expect(try socket.lockSession(tmp.dir, "a") == .held);
+    try std.testing.expect(!socket.cleanupStaleSocket(tmp.dir, "a"));
+    try std.testing.expect(try socket.sessionExists(tmp.dir, "a"));
+
+    lock.release();
+    try std.testing.expect(socket.cleanupStaleSocket(tmp.dir, "a"));
 }

@@ -24,8 +24,8 @@ wait_for_exit_code() {
   "$ZMX" run reuse -d sh -c 'sleep 3; exit 7'
   sleep 1
   run "$ZMX" list
-  [[ "$output" == *"name=reuse"* ]]
-  [[ "$output" != *"ended="* ]]
+  echo "$output" | grep -qF "name=reuse"
+  [ -z "$(echo "$output" | grep -F "ended=")" ]
 
   wait_for_exit_code reuse 7
 }
