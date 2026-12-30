@@ -234,8 +234,13 @@ pub fn main() !void {
         var cmd_args_raw: std.ArrayList([]const u8) = .empty;
         defer cmd_args_raw.deinit(alloc);
         var detached = false;
+        var is_exec = false;
         while (args.next()) |arg| {
-            if (std.mem.startsWith(u8, arg, "-d")) {
+            if (is_exec) {
+                try cmd_args_raw.append(alloc, arg);
+            } else if (cmd_args_raw.items.len == 0 and std.mem.eql(u8, arg, "--exec")) {
+                is_exec = true;
+            } else if (std.mem.startsWith(u8, arg, "-d")) {
                 detached = true;
             } else {
                 try cmd_args_raw.append(alloc, arg);
@@ -267,6 +272,7 @@ pub fn main() !void {
             error.OutOfMemory => return err,
         };
         std.log.info("socket path={s}", .{daemon.socket_path});
+        if (is_exec) return runExec(&daemon, detached, cmd_args_raw.items);
         return run(&daemon, detached, cmd_args_raw.items);
     } else if (std.mem.eql(u8, cmd, "send") or std.mem.eql(u8, cmd, "s")) {
         const session_name = args.next() orelse "";
@@ -1548,6 +1554,7 @@ fn help() !void {
         \\Commands:
         \\  [a]ttach <name> [command...]             Attach to session, creating if needed
         \\  [r]un <name> [-d] [command...]           Send command without attaching
+        \\  [r]un <name> -d --exec <path> [args...]  Start a program as the session, without a shell
         \\  [s]end <name> <text...>                  Send raw input to session PTY
         \\  [p]rint <name> <text...>                 Inject text into session display
         \\  [wr]ite <name> <file_path>               Write stdin to file_path through the session
@@ -2680,6 +2687,44 @@ fn send(cfg: *Cfg, session_name: []const u8, socket_path: []const u8, text_parts
         w.interface.flush() catch {};
         std.process.exit(SEND_UNKNOWN);
     };
+}
+
+/// Makes a session that is the program itself: no shell is started before it and none is left
+/// after it. A session that is there already is never typed into, its program may be anything.
+fn runExec(daemon: *Daemon, detached: bool, argv: []const []const u8) !void {
+    if (!detached) execRefused("--exec needs -d", .{});
+    if (argv.len == 0) execRefused("--exec needs a program", .{});
+    if (!std.fs.path.isAbsolute(argv[0])) {
+        execRefused("--exec needs the full path of the program: {s}", .{argv[0]});
+    }
+    const stat = std.fs.cwd().statFile(argv[0]) catch |err| {
+        execRefused("cannot start {s}: {s}", .{ argv[0], @errorName(err) });
+    };
+    if (stat.kind == .directory) execRefused("cannot start {s}: it is a directory", .{argv[0]});
+    posix.access(argv[0], posix.X_OK) catch |err| {
+        execRefused("cannot start {s}: {s}", .{ argv[0], @errorName(err) });
+    };
+
+    daemon.command = argv;
+    daemon.is_task_mode = false;
+    const result = try daemon.ensureSession();
+    if (result.is_daemon) return;
+    if (!result.created) {
+        execRefused("session \"{s}\" is there already, nothing was started", .{daemon.session_name});
+    }
+
+    var buf: [4096]u8 = undefined;
+    var w = std.fs.File.stdout().writer(&buf);
+    try w.interface.print("session \"{s}\" created\n", .{daemon.session_name});
+    try w.interface.flush();
+}
+
+fn execRefused(comptime fmt: []const u8, args: anytype) noreturn {
+    var buf: [4096]u8 = undefined;
+    var w = std.fs.File.stderr().writer(&buf);
+    w.interface.print("error: " ++ fmt ++ "\n", args) catch {};
+    w.interface.flush() catch {};
+    posix.exit(1);
 }
 
 fn run(daemon: *Daemon, detached: bool, command_args: [][]const u8) !void {

@@ -4,6 +4,10 @@ Use spec: https://common-changelog.org/
 
 ## Staged
 
+### Added
+
+- `zmx run <name> -d --exec <path> [args...]` starts a program as the session itself, with no login shell before it
+
 ## v0.7.0 - 2026-07-23
 
 ### Added

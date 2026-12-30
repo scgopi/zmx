@@ -186,6 +186,7 @@ const nu_completions =
     \\export extern "zmx run" [
     \\    name: string@"nu-complete zmx sessions"
     \\    -d
+    \\    --exec
     \\    --fish
     \\    ...rest: string
     \\]
