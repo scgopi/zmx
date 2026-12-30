@@ -63,3 +63,29 @@ PY
   [ -z "$(lsof -p "$agent_pid" | grep "locks/mine")" ]
   "$ZMX" kill mine
 }
+
+@test "a session whose daemon was killed is replaced, however long the folder's real path is" {
+  # macOS's own temporary folder is such a link: /var is /private/var.
+  real="$BATS_TEST_TMPDIR/$(printf 'd%.0s' $(seq 110))"
+  mkdir "$real"
+  export ZMX_DIR="$(mktemp -u /tmp/zmx-link.XXXXXX)"
+  ln -s "$real" "$ZMX_DIR"
+
+  for ask in run list; do
+    "$ZMX" run dead -d sleep 300
+    wait_for_session dead
+    shell_pid="$(daemon_of dead)"
+    kill -KILL "$(ps -o ppid= -p "$shell_pid" | tr -d ' ')" "$shell_pid"
+    sleep 0.5
+    [ -S "$ZMX_DIR/dead" ]
+    if [ "$ask" = list ]; then
+      "$ZMX" ls | grep -q "err=ConnectionRefused"
+      [ ! -e "$ZMX_DIR/dead" ]
+    fi
+    run "$ZMX" run dead -d sleep 300
+    [ "$status" -eq 0 ]
+    wait_for_session dead
+    "$ZMX" kill dead
+  done
+  rm "$ZMX_DIR"
+}

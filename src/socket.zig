@@ -83,12 +83,11 @@ pub fn lockSession(dir: std.fs.Dir, session_name: []const u8) !Lock {
 /// macOS while its accept queue is full. So this asks with a socket of the wrong type. The
 /// kernel looks at the type only after it has found a living socket behind the file, and
 /// before it looks at the queue.
-pub fn isAbandoned(dir: std.fs.Dir, session_name: []const u8) !bool {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_path = try std.os.getFdPath(dir.fd, &path_buf);
-    var buf: [max_socket_path_len + 1]u8 = undefined;
-    const path = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir_path, session_name });
-    const addr = try std.net.Address.initUnix(path);
+///
+/// Takes the path a daemon binds, not one made from the open folder: that one has its links
+/// resolved, and macOS's temporary folder (/var is /private/var) is then too long for a socket.
+pub fn isAbandoned(socket_path: []const u8) !bool {
+    const addr = try std.net.Address.initUnix(socket_path);
     const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
     defer posix.close(fd);
     return switch (posix.errno(posix.system.connect(fd, &addr.any, addr.getOsSockLen()))) {
@@ -99,7 +98,7 @@ pub fn isAbandoned(dir: std.fs.Dir, session_name: []const u8) !bool {
 
 /// Deletes a socket that refused a connection, unless it is a living one. Returns whether
 /// the session is gone.
-pub fn cleanupStaleSocket(dir: std.fs.Dir, session_name: []const u8) bool {
+pub fn cleanupStaleSocket(dir: std.fs.Dir, session_name: []const u8, socket_path: []const u8) bool {
     const lock = lockSession(dir, session_name) catch |err| {
         std.log.warn("no lock, keeping socket session={s} err={s}", .{ session_name, @errorName(err) });
         return false;
@@ -109,7 +108,7 @@ pub fn cleanupStaleSocket(dir: std.fs.Dir, session_name: []const u8) bool {
         std.log.warn("socket refused but its daemon lives session={s}", .{session_name});
         return false;
     }
-    if (!(isAbandoned(dir, session_name) catch false)) return false;
+    if (!(isAbandoned(socket_path) catch false)) return false;
     deleteSocket(dir, session_name);
     return true;
 }

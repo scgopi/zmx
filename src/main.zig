@@ -921,7 +921,7 @@ const Daemon = struct {
             const lock = try socket.lockSession(dir, self.session_name);
             if (lock != .held) {
                 if (!try socket.sessionExists(dir, self.session_name)) return lock;
-                if (socket.isAbandoned(dir, self.session_name) catch false) {
+                if (socket.isAbandoned(self.socket_path) catch false) {
                     socket.deleteSocket(dir, self.session_name);
                     return lock;
                 }
@@ -2107,7 +2107,7 @@ fn detachAll(cfg: *Cfg) !void {
     defer alloc.free(socket_path);
     const fd = ipc.connectSession(socket_path) catch |err| {
         std.log.err("session unresponsive: {s}", .{@errorName(err)});
-        if (err == error.ConnectionRefused) _ = socket.cleanupStaleSocket(dir, session_name);
+        if (err == error.ConnectionRefused) _ = socket.cleanupStaleSocket(dir, session_name, socket_path);
         return;
     };
     defer posix.close(fd);
@@ -2145,7 +2145,7 @@ fn kill(cfg: *Cfg, session_name: []const u8, force: bool) !void {
         var buf: [4096]u8 = undefined;
         var w = std.fs.File.stdout().writer(&buf);
         if (force) socket.deleteSocket(dir, session_name);
-        if (force or (err == error.ConnectionRefused and socket.cleanupStaleSocket(dir, session_name))) {
+        if (force or (err == error.ConnectionRefused and socket.cleanupStaleSocket(dir, session_name, socket_path))) {
             w.interface.print("cleaned up stale session {s}\n", .{session_name}) catch {};
         } else {
             w.interface.print(
@@ -2316,7 +2316,7 @@ fn fetchHistory(
     }
 
     const fd = ipc.connectSession(socket_path) catch |err| {
-        if (err == error.ConnectionRefused) _ = socket.cleanupStaleSocket(dir, session_name);
+        if (err == error.ConnectionRefused) _ = socket.cleanupStaleSocket(dir, session_name, socket_path);
         return err;
     };
     defer posix.close(fd);
@@ -2380,7 +2380,7 @@ fn history(cfg: *Cfg, session_name: []const u8, format: util.HistoryFormat) !voi
     }
     const fd = ipc.connectSession(socket_path) catch |err| {
         std.log.err("session unresponsive: {s}", .{@errorName(err)});
-        if (err == error.ConnectionRefused) _ = socket.cleanupStaleSocket(dir, session_name);
+        if (err == error.ConnectionRefused) _ = socket.cleanupStaleSocket(dir, session_name, socket_path);
         return;
     };
     defer posix.close(fd);
@@ -2439,7 +2439,7 @@ fn switchSesh(daemon: *Daemon, current_sesh: []const u8) !void {
     }
     const fd = ipc.connectSession(socket_path) catch |err| {
         std.log.err("session unresponsive: {s}", .{@errorName(err)});
-        if (err == error.ConnectionRefused) _ = socket.cleanupStaleSocket(dir, current_sesh);
+        if (err == error.ConnectionRefused) _ = socket.cleanupStaleSocket(dir, current_sesh, socket_path);
         return;
     };
     defer posix.close(fd);
@@ -2585,7 +2585,7 @@ fn writeFile(daemon: *Daemon, file_path: []const u8) !void {
 
     const result = ipc.probeSession(daemon.alloc, socket_path) catch |err| {
         std.log.err("session unresponsive: {s}", .{@errorName(err)});
-        if (err == error.ConnectionRefused and socket.cleanupStaleSocket(dir, daemon.session_name)) {
+        if (err == error.ConnectionRefused and socket.cleanupStaleSocket(dir, daemon.session_name, daemon.socket_path)) {
             w.interface.print("cleaned up stale session {s}\n", .{daemon.session_name}) catch {};
         } else {
             w.interface.print(
@@ -2682,7 +2682,7 @@ fn send(cfg: *Cfg, session_name: []const u8, socket_path: []const u8, text_parts
 
     const probe_result = ipc.probeSession(alloc, socket_path) catch |err| {
         std.log.err("session unresponsive: {s}", .{@errorName(err)});
-        if (err == error.ConnectionRefused and socket.cleanupStaleSocket(dir, session_name)) {
+        if (err == error.ConnectionRefused and socket.cleanupStaleSocket(dir, session_name, socket_path)) {
             w.interface.print("cleaned up stale session {s}\n", .{session_name}) catch {};
         } else if (dir.access(session_name, .{}) == error.FileNotFound) {
             w.interface.print("session {s} does not exist\n", .{session_name}) catch {};

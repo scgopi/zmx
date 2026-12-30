@@ -59,7 +59,7 @@ pub fn get_session_entries(
                 // daemon can miss the probe timeout; deleting its socket
                 // orphans it permanently.
                 const lives = err == error.ConnectionRefused and
-                    !socket.cleanupStaleSocket(dir, entry.name);
+                    !socket.cleanupStaleSocket(dir, entry.name, socket_path);
                 try sessions.append(alloc, .{
                     .name = name,
                     .pid = null,
@@ -1895,11 +1895,42 @@ test "a socket is kept while the session's lock is held" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     posix.close(try bindForTest(tmp.dir, "a"));
+    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir_path);
+    const path = try socket.getSocketPath(std.testing.allocator, dir_path, "a");
+    defer std.testing.allocator.free(path);
     const lock = try socket.lockSession(tmp.dir, "a");
     try std.testing.expect(try socket.lockSession(tmp.dir, "a") == .held);
-    try std.testing.expect(!socket.cleanupStaleSocket(tmp.dir, "a"));
+    try std.testing.expect(!socket.cleanupStaleSocket(tmp.dir, "a", path));
     try std.testing.expect(try socket.sessionExists(tmp.dir, "a"));
 
     lock.release();
-    try std.testing.expect(socket.cleanupStaleSocket(tmp.dir, "a"));
+    try std.testing.expect(socket.cleanupStaleSocket(tmp.dir, "a", path));
+}
+
+test "an abandoned socket is found through a link whose target is too long for a socket" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const long = [_]u8{'d'} ** socket.max_socket_path_len;
+    var real = try tmp.dir.makeOpenPath(&long, .{});
+    defer real.close();
+
+    const link = try std.fmt.allocPrint(alloc, "/tmp/zmx-link-{d}", .{std.c.getpid()});
+    defer alloc.free(link);
+    const target = try real.realpathAlloc(alloc, ".");
+    defer alloc.free(target);
+    try posix.symlink(target, link);
+    defer posix.unlink(link) catch {};
+
+    const path = try socket.getSocketPath(alloc, link, "a");
+    defer alloc.free(path);
+    const fd = try socket.createSocket(path);
+    posix.close(fd);
+
+    var entries = try get_session_entries(alloc, link);
+    defer entries.deinit(alloc);
+    defer for (entries.items) |e| alloc.free(e.name);
+    try std.testing.expectEqualStrings("ConnectionRefused", entries.items[0].error_name.?);
+    try std.testing.expect(!try socket.sessionExists(real, "a"));
 }

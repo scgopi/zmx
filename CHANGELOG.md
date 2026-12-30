@@ -8,6 +8,10 @@ Use spec: https://common-changelog.org/
 
 - `zmx run <name> -d --exec <path> [args...]` starts a program as the session itself, with no login shell before it
 
+### Fixed
+
+- A session whose daemon was killed is cleaned up and can be started again where the socket directory's real path is too long for a socket, as in macOS's temporary folder
+
 ## v0.7.0 - 2026-07-23
 
 ### Added
