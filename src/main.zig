@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = std.posix;
 const build_options = @import("build_options");
 const ghostty_vt = @import("ghostty-vt");
@@ -79,12 +80,29 @@ fn openSignalPipe() !void {
     sig_pipe = try posix.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
 }
 
-fn drainSignalPipe() void {
+/// Whether anything but the end of a child was signalled.
+fn drainSignalPipe() bool {
     var b: [16]u8 = undefined;
+    var other = false;
     while (true) {
-        const n = posix.read(sig_pipe[0], &b) catch return;
-        if (n == 0) return;
+        const n = posix.read(sig_pipe[0], &b) catch return other;
+        if (n == 0) return other;
+        for (b[0..n]) |sig| other = other or sig != posix.SIG.CHLD;
     }
+}
+
+extern "c" fn waitid(idtype: c_int, id: c_uint, info: *posix.siginfo_t, options: c_int) c_int;
+
+/// Leaves the ended program to the `waitpid` of the shutdown, which needs its pid until then.
+fn hasEnded(pid: i32) bool {
+    const P_PID = 1;
+    const WNOHANG = 1;
+    const WEXITED = 4;
+    const WNOWAIT = if (builtin.os.tag == .linux) 0x1000000 else 0x20;
+    var info = std.mem.zeroes(posix.siginfo_t);
+    if (waitid(P_PID, @intCast(pid), &info, WNOHANG | WEXITED | WNOWAIT) != 0) return false;
+    // Exited, killed or dumped: macOS answers for a paused program too.
+    return info.signo == posix.SIG.CHLD and info.code >= 1 and info.code <= 3;
 }
 
 fn detectHelp(arg: []const u8) bool {
@@ -690,6 +708,7 @@ const Daemon = struct {
     has_terminal_client: bool = false, // true only after a real attach (.Init received)
     created_at: u64, // unix timestamp (ns)
     is_task_mode: bool = false, // flag for when session is run as a task
+    ends_with_program: bool = false, // `run --exec`: whatever the program left behind
     task_exit_code: ?u8 = null, // null = running or n/a, set when task completes
     task_ended_at: ?u64 = null, // timestamp when task exited
     // Carries the tail of the previous PTY read so daemonLoop's task-exit marker
@@ -2707,6 +2726,9 @@ fn runExec(daemon: *Daemon, detached: bool, argv: []const []const u8) !void {
 
     daemon.command = argv;
     daemon.is_task_mode = false;
+    daemon.ends_with_program = true;
+    // As after a plain `run`: the first attach shows what was printed before it.
+    daemon.has_had_client = true;
     const result = try daemon.ensureSession();
     if (result.is_daemon) return;
     if (!result.created) {
@@ -2904,7 +2926,7 @@ fn clientLoop(client_sock_fd: i32) !ClientResult {
         _ = try posix.poll(poll_fds.items, -1);
 
         if (poll_fds.items[2].revents & posix.POLL.IN != 0) {
-            drainSignalPipe();
+            _ = drainSignalPipe();
             const next_size = ipc.getTerminalSize(posix.STDOUT_FILENO);
             try ipc.appendMessage(alloc, &sock_write_buf, .Resize, std.mem.asBytes(&next_size));
         }
@@ -3019,6 +3041,8 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32) !void {
     daemon.pty_fd = pty_fd;
     try openSignalPipe();
     installWakeHandler(posix.SIG.TERM);
+    if (daemon.ends_with_program) installWakeHandler(posix.SIG.CHLD);
+    var last_rounds: ?u8 = if (daemon.ends_with_program and hasEnded(daemon.pid)) 0 else null;
     var poll_fds = try std.ArrayList(posix.pollfd).initCapacity(daemon.alloc, 8);
     defer poll_fds.deinit(daemon.alloc);
 
@@ -3065,15 +3089,26 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32) !void {
             });
         }
 
-        _ = try posix.poll(poll_fds.items, -1);
+        // On Linux a child of the program can hold the terminal open for as long as it likes. Its
+        // last words still go out, but not those of a child that never stops talking.
+        const ready = try posix.poll(poll_fds.items, if (last_rounds == null) -1 else 0);
+        if (last_rounds) |*rounds| {
+            if (ready == 0 or rounds.* == 64) {
+                std.log.info("program ended session={s}", .{daemon.session_name});
+                break :daemon_loop;
+            }
+            rounds.* += 1;
+        }
 
         if (poll_fds.items[2].revents & posix.POLL.IN != 0) {
-            drainSignalPipe();
-            std.log.info(
-                "SIGTERM received, shutting down gracefully session={s}",
-                .{daemon.session_name},
-            );
-            break :daemon_loop;
+            if (drainSignalPipe()) {
+                std.log.info(
+                    "SIGTERM received, shutting down gracefully session={s}",
+                    .{daemon.session_name},
+                );
+                break :daemon_loop;
+            }
+            if (last_rounds == null and hasEnded(daemon.pid)) last_rounds = 0;
         }
 
         if (poll_fds.items[0].revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL) != 0) {
@@ -3302,9 +3337,10 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32) !void {
     }
 }
 
-fn wakeSignalPipe(_: i32, _: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
+fn wakeSignalPipe(sig: i32, _: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
     const saved = std.c._errno().*;
-    _ = std.c.write(sig_pipe[1], "x", 1);
+    const byte: [1]u8 = .{@intCast(sig)};
+    _ = std.c.write(sig_pipe[1], &byte, 1);
     std.c._errno().* = saved;
 }
 

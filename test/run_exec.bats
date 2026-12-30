@@ -39,6 +39,53 @@ slow_home() {
   gone short
 }
 
+# Without the watch this and the next are red on Linux only: macOS takes the terminal away with the program.
+@test "exec: the session ends with the program although its child holds the terminal" {
+  "$ZMX" run kid -d --exec /bin/sh -c "(trap '' HUP; sleep 20) & sleep 1"
+  wait_for_session kid
+  gone kid
+}
+
+@test "exec: a program that is over at once leaves no session" {
+  for n in 1 2 3 4 5; do
+    "$ZMX" run "quick$n" -d --exec /bin/sh -c "trap '' HUP; sleep 20 &"
+    gone "quick$n"
+  done
+}
+
+@test "exec: a child that ends does not end the session" {
+  "$ZMX" run parent -d --exec /bin/sh -c '/bin/sleep 0.2; echo after-$((40+2)); sleep 30'
+  wait_for_output parent after-42
+  sleep 0.5
+  "$ZMX" ls --short | grep -qx parent
+}
+
+@test "exec: a program that is only paused keeps its session" {
+  "$ZMX" run paused -d --exec /bin/sh -c 'echo $$ > "$0"; kill -STOP $$; echo on-$((40+2)); sleep 30' "$BATS_TEST_TMPDIR/pid"
+  wait_for_session paused
+  sleep 0.5
+  "$ZMX" ls --short | grep -qx paused
+  kill -CONT "$(cat "$BATS_TEST_TMPDIR/pid")"
+  wait_for_output paused on-42
+}
+
+@test "exec: the first attach shows what was printed before it" {
+  "$ZMX" run seen -d --exec /bin/sh -c 'echo before-$((40+2)); sleep 30'
+  wait_for_output seen before-42
+  TERM=xterm-256color python3 -c 'import pty, sys; pty.spawn(sys.argv[1:])' "$ZMX" attach seen \
+    < /dev/null > "$BATS_TEST_TMPDIR/screen" 2>/dev/null 3>&- &
+  viewer=$!
+  for _ in $(seq 50); do grep -q before-42 "$BATS_TEST_TMPDIR/screen" && break; sleep 0.1; done
+  kill "$viewer"
+  grep -q before-42 "$BATS_TEST_TMPDIR/screen"
+}
+
+# GraphCode looks for these words in the program file to know that it can use the option.
+@test "exec: the help names the option in the words others look for" {
+  run "$ZMX" help
+  [[ "$output" == *"-d --exec <path>"* ]]
+}
+
 @test "exec: nothing the program prints ends the session" {
   "$ZMX" run marks -d --exec /bin/sh -c 'sleep 1; printf "ZMX_TASK_%s:7\n" COMPLETED; echo seen-$((40+2)); sleep 30'
   wait_for_output marks seen-42 5
