@@ -39,6 +39,14 @@ slow_home() {
   gone short
 }
 
+@test "exec: nothing the program prints ends the session" {
+  "$ZMX" run marks -d --exec /bin/sh -c 'sleep 1; printf "ZMX_TASK_%s:7\n" COMPLETED; echo seen-$((40+2)); sleep 30'
+  wait_for_output marks seen-42 5
+  run "$ZMX" ls
+  [[ "$output" == *"name=marks"* ]]
+  [[ "$output" != *"ended="* ]]
+}
+
 @test "exec: a session that is there is left alone" {
   "$ZMX" run there -d --exec /bin/cat
   wait_for_session there
@@ -57,6 +65,11 @@ slow_home() {
     [ "$status" -eq 1 ]
     [[ "$output" == *"error:"* ]]
   done
+  cp /bin/cat "$BATS_TEST_TMPDIR/here"
+  cd "$BATS_TEST_TMPDIR"
+  run "$ZMX" run never -d --exec ./here
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"full path"* ]]
   run "$ZMX" run never -d --exec
   [ "$status" -eq 1 ]
   run "$ZMX" run never --exec /bin/cat
